@@ -1,0 +1,123 @@
+{
+  "repository": "https://github.com/gtonkinhill/tracs",
+  "tag": "v1.1.4",
+  "tree_sha": "de9282a64fba8e3d4386ce114e50d55e7fddc440",
+  "metadata_version": "1.1.3",
+  "source_files": [
+    {
+      "path": "LICENSE",
+      "git_sha1": "c40872fc8b22455f67a8b260c6a00c1243d6e798",
+      "sha256": "3542b8537fbeabadb59e996a686959d151fb38fc7572ef52f729defcacee8f2c"
+    },
+    {
+      "path": "README.md",
+      "git_sha1": "dbe850eb4e631aa08f336fc7c9845e2636f9ade6",
+      "sha256": "2668629008838f89d5db63a52570bff1d703bf8a4ddda26a6e78a9302a0e312f"
+    },
+    {
+      "path": "pyproject.toml",
+      "git_sha1": "da2f009fbc9c4b721e99e06909a311679f8caf3e",
+      "sha256": "619ab7ee76324472640daa1b5686135c3f9a8bfd5c082bc6c99ae8a1df1cc78d"
+    },
+    {
+      "path": "setup.py",
+      "git_sha1": "b17e768668df62e0e32d7bb927a3d9a602c67dc8",
+      "sha256": "2d212a0ec4d945d1156c055dedc696f0b01ae3cb0a7d242adb59bc0b018b5d2a"
+    },
+    {
+      "path": "src/dmultinomial.hpp",
+      "git_sha1": "ecb8fbe0b7fbfe3c398f71ca16bec99a886dd58a",
+      "sha256": "74d93ad20e5d011f13e3604c6ff657342d33ef458f107f81d4488ef807a7e6b6"
+    },
+    {
+      "path": "src/kseq.h",
+      "git_sha1": "bbe012552ff3b2ac047ddd10655e80827bbb4008",
+      "sha256": "3315b39279186e9b5a2ad541f2baef1f16ad646f52efa50eaa868c446f3e9b3c"
+    },
+    {
+      "path": "src/pairsnp.hpp",
+      "git_sha1": "0d1ebe59ab513d4d2d3fb0b6d7000cc22967a380",
+      "sha256": "f90a3ca2cf76857210e58223d9496254420ef1b3fe7c356d389753bf3fcd1b87"
+    },
+    {
+      "path": "src/python_bindings.cpp",
+      "git_sha1": "c6fde1633b41a8d0c1fc400eb1a22a20ee6acf5d",
+      "sha256": "0d1da899e98468b51a9ad2be0f6740cd121b54e25ce5d795c07c758c43e5c6ba"
+    },
+    {
+      "path": "src/transcluster.hpp",
+      "git_sha1": "6a63a20e43866201b6c46939adbe90a07f3c7733",
+      "sha256": "a33586b3fc3ec6c7ec9f86459b4ce4a56d25b4b6888c7d37e6feee94eaa4c721"
+    },
+    {
+      "path": "tracs/__init__.py",
+      "git_sha1": "22a68d4f3186e18177e7e7cf2c31965888ad1".replace("cf2c31965888ad1","cf2c31965865888ad1"),
+      "sha256": "499fb8d0541cd02ef899f95f3958c0788c3e29b3f8bd7376113c48c34ec2e0a1"
+    },
+    {
+      "path": "tracs/__main__.py",
+      "git_sha1": "048e794421350a2d9886beffc4802136e3347c22",
+      "sha256": "a56b503ba0c4e4b5d66d2f7f873057ee24abbd378989d50b0149d77bb7cea1d1"
+    },
+    {
+      "path": "tracs/align.py",
+      "git_sha1": "14c9b5a0c323b0bff0f1ba857209bfaa96ddc24a",
+      "sha256": "46d7b433e356dccebfb2af808633640f5b99af4b0cacfc2ac22365d7b6cb6452"
+    },
+    {
+      "path": "tracs/build_db.py",
+      "git_sha1": "9018f806aaef47071ed253e41ae1aa41512549d1",
+      "sha256": "fe9cc7e5c0abffadfd0cf0f80d4504336cb3f84668af7c2d85b0c4c8e005e130"
+    },
+    {
+      "path": "tracs/cluster.py",
+      "git_sha1": "a75c37f0a5995f4a2032d5f4f16e7200e0d32d3e",
+      "sha256": "2b376b683c145a8dc80abf0058657964e6ceb2147a25bcd8ccda5ce613acfc82"
+    },
+    {
+      "path": "tracs/combine.py",
+      "git_sha1": "390a8c96498fdc6571aa46235fe731a3b624a3a6",
+      "sha256": "1083d0b1d546d2660b6c13412f3e1a922246c27ffef480d6c8c2f39e4192d714"
+    },
+    {
+      "path": "tracs/dirichlet_multinomial.py",
+      "git_sha1": "6cdd616850b279c459dbdc514663080c84a80229",
+      "sha256": "29c534e37201a9fb0ab33d71e100a301486f74bd479a73903df59e0afaffb1e2"
+    },
+    {
+      "path": "tracs/distance.py",
+      "git_sha1": "6a03609459ac7f77448507a0af81c071a175d1ec",
+      "sha256": "1ecbeeaa75097af398451693409c06570b9835391e97325fe0abb88b242e8ed4"
+    },
+    {
+      "path": "tracs/pileup.py",
+      "git_sha1": "57dffb768f3d0b08ff2136a4d277f2a2297080c0",
+      "sha256": "3c97203adc046d0b0ea1c75f776b029cc22eb1b3a6713d4b68c64f0d90e72f13"
+    },
+    {
+      "path": "tracs/pipe.py",
+      "git_sha1": "224ba0502841d9b8a40644845c91613b9dcd6b31",
+      "sha256": "af06d90abb03d95ff635d0bf903a085a6601ae903dd1178682f16af38082894d"
+    },
+    {
+      "path": "tracs/plots.py",
+      "git_sha1": "6fbc2a71c72d0cd82b230d02bc096d04a93aea40",
+      "sha256": "69c2a1124a989ed5394d60c133587353748ce1673c659df75ffb669d9eaf770a"
+    },
+    {
+      "path": "tracs/threshold.py",
+      "git_sha1": "ab16f9c79ff96025e6a918f9854ef6c4755d02d4",
+      "sha256": "862654f80074d1e350ad26a70123fa034c25ed2104ec194b9a2be78c12c70eee"
+    },
+    {
+      "path": "tracs/transcluster.py",
+      "git_sha1": "129c496be02716c4832bffb58573f11caad4486b",
+      "sha256": "fd8deaf996d84c44258ed1d53ccfa5a84cff47ceb34225e7a9ec4bb70d4618bc"
+    },
+    {
+      "path": "tracs/utils.py",
+      "git_sha1": "7d7120a45693909bdd52377f989e79e5e0c44156",
+      "sha256": "fc239e729c80f8f4665de478c5f27b292e5b4d8bf79f9657d2c2fe57ddc3b80d"
+    }
+  ]
+}
