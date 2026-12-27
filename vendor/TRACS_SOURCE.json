@@ -51,7 +51,7 @@
     },
     {
       "path": "tracs/__init__.py",
-      "git_sha1": "22a68d4f3186e18177e7e7cf2c31965888ad1".replace("cf2c31965888ad1","cf2c31965865888ad1"),
+      "git_sha1": "22a68d4f3186e18177e7e7cf2c31965865888ad1",
       "sha256": "499fb8d0541cd02ef899f95f3958c0788c3e29b3f8bd7376113c48c34ec2e0a1"
     },
     {
