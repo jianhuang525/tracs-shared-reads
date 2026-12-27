@@ -16,6 +16,13 @@ for tool in python minimap2 samtools htsbox sourmash gzip make; do
     command -v "$tool" >/dev/null 2>&1 || { printf 'Missing tool in tracs environment: %s\n' "$tool" >&2; exit 1; }
 done
 
+version=$(minimap2 --version) || exit 1
+case "$version" in
+    2.30-r1287|2.31-r1302) ;;
+    *) printf 'Unsupported minimap2 version: %s (expected exactly 2.30-r1287 or 2.31-r1302 from the bundled sources)\n' "$version" >&2; exit 1 ;;
+esac
+release=${version%%-r*}
+
 python - <<'PY'
 import hashlib
 import importlib
@@ -46,12 +53,6 @@ print('TRACS source and extension verified.')
 PY
 if [ "$?" -ne 0 ]; then exit 1; fi
 
-version=$(minimap2 --version) || exit 1
-case "$version" in
-    2.30|2.30-r[0-9]*|2.31|2.31-r[0-9]*) ;;
-    *) printf 'Unsupported minimap2 version: %s (requires 2.30 or 2.31)\n' "$version" >&2; exit 1 ;;
-esac
-release=${version%%-r*}
 for archive in "vendor/minimap2-v$release.tar.gz" vendor/htsbox-counts-source.tar.gz vendor/zlib-1.4.tar.gz; do
     [ -f "$archive" ] || { printf 'Missing offline source: %s\n' "$archive" >&2; exit 1; }
     gzip -t "$archive" || exit 1

@@ -2,10 +2,11 @@
 import ast
 import hashlib
 import inspect
-import json
 from pathlib import Path
 import numpy as np
 import os
+
+from runner_io import atomic_json
 
 
 def create_memfd():
@@ -43,7 +44,7 @@ class CountsCapture:
 
     def write(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, indent=2) + "\n")
+        atomic_json(self.path, self.data)
 
     def state(self, state):
         self.data["state"] = state

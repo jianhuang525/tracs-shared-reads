@@ -1,6 +1,7 @@
 """Shared paired-read mapping, followed by unmodified TRACS per-reference analysis."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 import csv
 import fcntl
 import gzip
@@ -22,6 +23,7 @@ from reference_selection import select_references, write_selection
 from post_profile import PostProfile
 from counts_io import CountsCapture, verified_align, create_memfd
 from build_counts import build_counts
+from runner_io import atomic_json, check_link, check_manifest, computed_record, publication_paths, read_record
 
 
 def identifier(value):
@@ -92,12 +94,15 @@ def pileup_from_sam(sam, reference, outdir, prefix, threads, Q, q, l, V, T, max_
 
 def reference_worker(args):
     profile = PostProfile(args.reference, args.postprocess_mode)
-    status = "failed"
     try:
         reference_worker_profiled(args, profile)
-        status = "complete"
-    finally:
-        profile.finish(args.profile_output, args.output, status)
+    except BaseException as error:
+        try:
+            profile.finish(args.profile_output, args.output, "failed")
+        except Exception as diagnostic:
+            error.add_note(f"Failed to save worker profile: {diagnostic!r}")
+        raise
+    profile.finish(args.profile_output, args.output, "complete")
 
 
 def reference_worker_profiled(args, profile):
@@ -133,10 +138,6 @@ def reference_worker_profiled(args, profile):
     if args.keep_all:
         argv.append("--keep-all")
     native_args = module.align_parser(argparse.ArgumentParser()).parse_args(argv)
-    module.align_and_pileup = replay
-    module.gzip = profile.gzip_proxy(native_gzip, args.postprocess_mode)
-    module.find_dirichlet_priors = profile.timed(native_prior, "prior_fit")
-    module.calculate_posteriors = profile.timed(native_posterior, "posterior_estimate")
     capture = CountsCapture(args.profile_output.with_name(args.reference.stem + ".counts.json"), args.save_raw_counts)
     def load_counts(ref, parsed):
         import numpy as np
@@ -149,23 +150,30 @@ def reference_worker_profiled(args, profile):
             if array.dtype != np.dtype("<f8") or array.shape != (expected, 4):
                 raise RuntimeError("Structured counts dtype/shape mismatch")
             return array
-    native_align = verified_align(module, loader=load_counts if args.counts_mode == "structured" else None, capture=capture)
-    native_start = time.monotonic()
+    native_start = None
     try:
+        module.align_and_pileup = replay
+        module.gzip = profile.gzip_proxy(native_gzip, args.postprocess_mode)
+        module.find_dirichlet_priors = profile.timed(native_prior, "prior_fit")
+        module.calculate_posteriors = profile.timed(native_posterior, "posterior_estimate")
+        native_align = verified_align(module, loader=load_counts if args.counts_mode == "structured" else None,
+                                      capture=capture)
+        native_start = time.monotonic()
         native_align(native_args)
     finally:
-        native_end = time.monotonic()
         module.align_and_pileup = original
         module.gzip = native_gzip
         module.find_dirichlet_priors = native_prior
         module.calculate_posteriors = native_posterior
+        native_end = time.monotonic()
         try:
             for array in counts_arrays:
                 array._mmap.close()
         finally:
             if counts_fd is not None:
                 os.close(counts_fd)
-        profile.native_remainder(native_start, native_end)
+        if native_start is not None:
+            profile.native_remainder(native_start, native_end)
     if len(calls) != 1:
         raise RuntimeError("Native TRACS did not process the reference exactly once")
     expected = args.output / f"{args.sample}_ref_{args.reference.stem}_pileup.txt.gz"
@@ -196,6 +204,7 @@ def provenance(args, version):
             "minimap2": version, "tracs_version": package.version, "native_sources": native,
             "tools": tools,
             "wrapper_sha256": sha256(__file__), "keep_all": args.keep_all,
+            "runner_io_sha256": sha256(Path(__file__).with_name("runner_io.py")),
             "reference_selection_sha256": sha256(Path(__file__).with_name("reference_selection.py")),
             "refs": args.refs, "max_references": args.max_references,
             "threads": args.threads, "reference_jobs": args.reference_jobs,
@@ -210,9 +219,13 @@ def provenance(args, version):
 
 def log_stage(attempt, text):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text}"
-    print(line, flush=True)
-    with (attempt / "progress.log").open("a") as handle:
+    with open(attempt / "progress.log", "a", opener=no_follow) as handle:
         handle.write(line + "\n")
+    print(line, flush=True)
+
+
+def no_follow(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW)
 
 
 def process_reference(args, attempt, ref, threads):
@@ -232,7 +245,7 @@ def process_reference(args, attempt, ref, threads):
         cmd.append("--keep-all")
     env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
            "MKL_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1"}
-    with (attempt / "logs" / (ref + ".log")).open("wb") as log:
+    with (attempt / "logs" / "workers" / (ref + ".log")).open("xb") as log:
         subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env, check=True)
     files = []
     for source in sorted(output.iterdir()):
@@ -253,7 +266,7 @@ def process_reference(args, attempt, ref, threads):
 
 
 def run_alignment(args, attempt):
-    for directory in ("references", "sam", "reference_work", "logs"):
+    for directory in ("references", "sam", "reference_work", "logs", "logs/workers"):
         (attempt / directory).mkdir()
     log_stage(attempt, f"{args.sample}: screening")
     with ZipFile(args.database) as archive:
@@ -285,7 +298,7 @@ def run_alignment(args, attempt):
         write_selection(attempt, selection)
         saved_provenance = json.loads((attempt / "provenance.json").read_text())
         saved_provenance["reference_selection"] = selection
-        (attempt / "provenance.json").write_text(json.dumps(saved_provenance, indent=2) + "\n")
+        atomic_json(attempt / "provenance.json", saved_provenance)
         if not refs:
             raise ValueError(f"No candidate references for {args.sample}")
         with (attempt / "sam" / "targets.tsv").open("x") as manifest:
@@ -303,7 +316,7 @@ def run_alignment(args, attempt):
                 manifest.write(f"{reference}\t{sam}\n")
     (attempt / "candidates.txt").write_text("".join(ref + "\n" for ref in refs))
     log_stage(attempt, f"{args.sample}: mapping {len(refs)} references, {args.threads} threads")
-    with (attempt / "logs" / "mapper.log").open("wb") as log:
+    with (attempt / "logs" / "mapper.log").open("xb") as log:
         subprocess.run([str(args.mapper), str(args.threads), str(args.r1), str(args.r2),
                         str(attempt / "sam" / "targets.tsv")], stdout=log, stderr=subprocess.STDOUT, check=True)
     for ref in refs:
@@ -333,14 +346,70 @@ def run_alignment(args, attempt):
     return refs, completed, selection
 
 
-def align(args, version):
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = args.output.parent / (args.output.name + ".lock")
-    with lock_path.open("a") as lock:
+@contextmanager
+def output_lock(output):
+    parent = output.parent.resolve()
+    # Batch locks live beside align_out. Standalone outputs may have no
+    # writable grandparent, so reserve a namespace no sample ID can occupy.
+    locks = parent.with_name("align_locks") if parent.name == "align_out" else parent / ".locks"
+    locks.mkdir(exist_ok=True)
+    if locks.is_symlink():
+        raise ValueError(f"Unexpected lock directory symlink: {locks}")
+    with open(locks / output.name, "a", opener=no_follow) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError(f"Another process owns sample output: {args.output}") from None
+            raise RuntimeError(f"Another process owns sample output: {output}") from None
+        yield
+
+
+def publish(args, attempt, marker, *, recover=False):
+    complete = attempt / "align.complete"
+    already_complete = recover and os.path.lexists(complete)
+    if already_complete:
+        if read_record(complete) != marker:
+            raise ValueError(f"Conflicting completion record: {complete}")
+        if os.path.lexists(args.output):
+            raise FileExistsError(args.output)
+    try:
+        # A crash may have left the right link but no final marker.
+        if not recover or not os.path.lexists(args.output):
+            args.output.symlink_to(attempt.resolve(strict=True), target_is_directory=True)
+        check_link(args.output, attempt)
+        if not already_complete:
+            atomic_json(complete, marker, replace=False)
+    except BaseException as error:
+        try:
+            log_stage(attempt, f"{args.sample}: publication failed: {error!r}")
+        except Exception as diagnostic:
+            error.add_note(f"Failed to log publication error: {diagnostic!r}")
+        raise
+    try:
+        log_stage(attempt, f"{args.sample}: successful, {len(marker['references'])} references")
+        print(f"{args.sample}: {args.output}", flush=True)
+    except OSError as diagnostic:
+        print(f"Published {args.output}, but failed to log success: {diagnostic}", file=sys.stderr)
+
+
+def recover_link(args):
+    attempt = args.work_dir / identifier(args.sample)
+    # Reject a different destination before creating any lock there.
+    marker = computed_record(args.output, attempt)
+    with output_lock(args.output):
+        if marker != computed_record(args.output, attempt):
+            raise ValueError(f"Computation record changed: {attempt}")
+        check_manifest(attempt, args.sample, marker)
+        publish(args, attempt, marker, recover=True)
+
+
+def align(args, version):
+    # Neither tree may contain the other, even through a symlinked parent.
+    work = (args.work_dir / args.sample).resolve()
+    output = args.output.parent.resolve() / args.output.name
+    if work.is_relative_to(output) or output.is_relative_to(work):
+        raise ValueError("Output link and sample work directory must be separate")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with output_lock(args.output):
         if args.output.exists() or args.output.is_symlink():
             raise FileExistsError(f"Output already exists; preserving existing files: {args.output}")
         signature = provenance(args, version)
@@ -351,20 +420,21 @@ def align(args, version):
         except FileExistsError:
             raise FileExistsError(f"Sample work directory already exists; preserving existing files: {attempt}") from None
         print(f"{args.sample}: attempt {attempt}", flush=True)
-        (attempt / "provenance.json").write_text(json.dumps(signature, indent=2) + "\n")
         try:
+            atomic_json(attempt / "provenance.json", signature, replace=False)
             refs, outputs, selection = run_alignment(args, attempt)
-            log_stage(attempt, f"{args.sample}: successful, {len(refs)} references")
             marker = {"provenance": signature, "references": refs, "outputs": outputs,
-                      "reference_selection": selection}
-            temporary = attempt / "align.complete.tmp"
-            temporary.write_text(json.dumps(marker, indent=2) + "\n")
-            temporary.rename(attempt / "align.complete")
-            args.output.symlink_to(attempt, target_is_directory=True)
+                      "reference_selection": selection, "publication": publication_paths(args.output, attempt)}
+            check_manifest(attempt, args.sample, marker)
+            atomic_json(attempt / "align.computed", marker, replace=False)
         except BaseException as error:
-            (attempt / "failure.txt").write_text(f"{type(error).__name__}: {error}\n")
+            try:
+                with (attempt / "failure.txt").open("x") as handle:
+                    handle.write(f"{type(error).__name__}: {error}\n")
+            except Exception as diagnostic:
+                error.add_note(f"Failed to log computation error: {diagnostic!r}")
             raise
-        print(f"{args.sample}: {args.output}", flush=True)
+        publish(args, attempt, marker)
 
 
 def main():
@@ -374,6 +444,10 @@ def main():
     build.add_argument("--output", type=Path, required=True)
     build.add_argument("--threads", type=int, default=4)
     build.add_argument("--source-tar", type=Path)
+    recover = commands.add_parser("recover-link", help="Publish verified computed files without rerunning")
+    recover.add_argument("--sample", required=True)
+    recover.add_argument("--work-dir", type=Path, required=True)
+    recover.add_argument("--output", type=Path, required=True)
     sub = commands.add_parser("align")
     for flag in ("r1", "r2", "database", "mapper", "output", "work-dir"):
         sub.add_argument("--" + flag, type=Path, required=True)
@@ -406,6 +480,9 @@ def main():
     for key, value in vars(args).items():
         if isinstance(value, Path):
             setattr(args, key, value.expanduser().absolute())
+    if args.command == "recover-link":
+        recover_link(args)
+        return
     if args.threads < 1:
         parser.error("--threads must be positive")
     if args.command in ("align", "_reference") and args.counts_mode == "structured":

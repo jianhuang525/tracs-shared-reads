@@ -17,11 +17,25 @@
 
 typedef struct {
     FILE *file;
-    const char *path;
+    shared_target_t *target;
+    int failed;
     size_t used;
     unsigned char raw[65280];
     unsigned char packed[65536];
 } structured_bam_t;
+
+static void sb_fail(structured_bam_t *out, const char *message)
+{
+    out->failed = 1;
+    shared_worker_error(message, out->target->sam);
+}
+
+static void sb_write(structured_bam_t *out, const void *data, size_t length)
+{
+    if (fwrite(data, 1, length, out->file) != length)
+        sb_fail(out, "cannot write BAM block");
+    else out->target->size += length;
+}
 
 static void sb_u32(unsigned char *p, uint32_t v)
 {
@@ -34,30 +48,33 @@ static void sb_flush(structured_bam_t *out)
     z_stream stream;
     size_t length;
     int status;
-    if (!out->used) return;
+    if (out->failed || !out->used) return;
     memset(&stream, 0, sizeof(stream));
-    if (deflateInit2(&stream, 1, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK)
-        shared_error("cannot initialize BAM deflate", out->path);
+    if (deflateInit2(&stream, 1, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        sb_fail(out, "cannot initialize BAM deflate");
+        return;
+    }
     memcpy(out->packed, head, sizeof(head));
     stream.next_in = out->raw; stream.avail_in = (uInt)out->used;
     stream.next_out = out->packed + 18; stream.avail_out = 65536 - 26;
     status = deflate(&stream, Z_FINISH);
     length = 18 + stream.total_out + 8;
-    if (status != Z_STREAM_END || length > 65536 || deflateEnd(&stream) != Z_OK)
-        shared_error("cannot finish BAM deflate block", out->path);
+    if (deflateEnd(&stream) != Z_OK || status != Z_STREAM_END || length > 65536) {
+        sb_fail(out, "cannot finish BAM deflate block");
+        return;
+    }
     out->packed[16] = (unsigned char)(length - 1);
     out->packed[17] = (unsigned char)((length - 1) >> 8);
     sb_u32(out->packed + length - 8, (uint32_t)crc32(0, out->raw, (uInt)out->used));
     sb_u32(out->packed + length - 4, (uint32_t)out->used);
-    if (fwrite(out->packed, 1, length, out->file) != length)
-        shared_error("cannot write BAM block", out->path);
+    sb_write(out, out->packed, length);
     out->used = 0;
 }
 
 static void sb_bytes(structured_bam_t *out, const void *data, size_t length)
 {
     const unsigned char *p = data;
-    while (length) {
+    while (length && !out->failed) {
         size_t available = sizeof(out->raw) - out->used;
         size_t take = length < available ? length : available;
         memcpy(out->raw + out->used, p, take);
@@ -73,31 +90,62 @@ static void sb_integer(structured_bam_t *out, uint32_t value)
     sb_bytes(out, bytes, 4);
 }
 
-static structured_bam_t *structured_bam_open(const char *path, int flags)
+static int sb_matches(const shared_target_t *target, const struct stat *info)
 {
-    int fd = open(path, flags, 0666);
+    return S_ISREG(info->st_mode) && info->st_dev == target->device &&
+           info->st_ino == target->inode && info->st_size == target->size;
+}
+
+/* Only the header may create the file. Each target belongs to one writer,
+ * which tracks the expected size independently of the filesystem. */
+static structured_bam_t *structured_bam_open(shared_target_t *target, int flags)
+{
+    int fd = open(target->sam, flags | O_NOFOLLOW | O_NONBLOCK, 0666);
+    struct stat info;
     structured_bam_t *out;
-    if (fd < 0) shared_error("cannot open structured BAM", path);
-    out = shared_alloc(1, sizeof(*out));
-    out->file = fdopen(fd, "wb"); out->path = path;
-    if (!out->file) shared_error("cannot initialize BAM stream", path);
+    if (fd < 0 || fstat(fd, &info)) {
+        if (fd >= 0) close(fd);
+        shared_worker_error("cannot open structured BAM", target->sam);
+        return NULL;
+    }
+    if (flags & O_CREAT) {
+        target->device = info.st_dev;
+        target->inode = info.st_ino;
+        target->size = 0;
+    }
+    if (!sb_matches(target, &info) || (!(flags & O_CREAT) && target->size <= 0)) {
+        close(fd);
+        shared_worker_error("BAM replaced or length changed", target->sam);
+        return NULL;
+    }
+    out = calloc(1, sizeof(*out));
+    if (!out || !(out->file = fdopen(fd, "wb"))) {
+        close(fd);
+        free(out);
+        shared_worker_error("cannot initialize BAM stream", target->sam);
+        return NULL;
+    }
+    out->target = target;
     return out;
 }
 
 static void structured_bam_close(structured_bam_t *out)
 {
+    struct stat info;
     sb_flush(out);
-    if (fclose(out->file) != 0) shared_error("cannot close structured BAM", out->path);
+    if (fclose(out->file) != 0 || lstat(out->target->sam, &info) || !sb_matches(out->target, &info))
+        sb_fail(out, "cannot verify closed BAM");
     free(out);
 }
 
-static structured_bam_t *structured_bam_append(const char *path)
+static structured_bam_t *structured_bam_append(shared_target_t *target)
 {
-    return structured_bam_open(path, O_WRONLY | O_APPEND);
+    return structured_bam_open(target, O_WRONLY | O_APPEND);
 }
 
-static void structured_bam_header(const mm_idx_t *mi, const char *path, int argc, char **argv)
+static void structured_bam_header(const mm_idx_t *mi, shared_target_t *target, int argc, char **argv)
 {
+    const char *path = target->sam;
     structured_bam_t *out;
     uint32_t i;
     size_t length = strlen("@HD\tVN:1.6\tSO:unsorted\n");
@@ -113,7 +161,12 @@ static void structured_bam_header(const mm_idx_t *mi, const char *path, int argc
     cursor = text + sprintf(text, "@HD\tVN:1.6\tSO:unsorted\n");
     for (i = 0; i < mi->n_seq; ++i)
         cursor += sprintf(cursor, "@SQ\tSN:%s\tLN:%u\n", mi->seq[i].name, mi->seq[i].len);
-    out = structured_bam_open(path, O_WRONLY | O_CREAT | O_EXCL);
+    out = structured_bam_open(target, O_WRONLY | O_CREAT | O_EXCL);
+    if (!out) {
+        free(text);
+        check_worker_errors("cannot create BAM header");
+        return;
+    }
     sb_bytes(out, "BAM\1", 4);
     sb_integer(out, (uint32_t)(cursor - text));
     sb_bytes(out, text, cursor - text);
@@ -125,21 +178,24 @@ static void structured_bam_header(const mm_idx_t *mi, const char *path, int argc
     }
     free(text);
     structured_bam_close(out);
+    check_worker_errors("incomplete BAM header");
 }
 
-static void structured_bam_finish(const char *path)
+static void structured_bam_finish(shared_target_t *target)
 {
     static const unsigned char eof[28] = {31,139,8,4,0,0,0,0,0,255,6,0,66,67,2,0,27,0,3,0,0,0,0,0,0,0,0,0};
-    FILE *file = fopen(path, "ab");
-    if (!file || fwrite(eof, 1, sizeof(eof), file) != sizeof(eof) || fclose(file) != 0)
-        shared_error("cannot finalize BAM EOF", path);
+    structured_bam_t *out = structured_bam_append(target);
+    if (out) {
+        sb_write(out, eof, sizeof(eof));
+        structured_bam_close(out);
+    }
+    check_worker_errors("incomplete BAM output, cannot finalize EOF");
 }
 
 static const mm_reg1_t *sb_primary(int n, const mm_reg1_t *regs)
 {
     int i;
     for (i = 0; i < n; ++i) if (regs[i].sam_pri) return regs + i;
-    if (n) shared_error("native fragment has no primary alignment", "BAM transport");
     return NULL;
 }
 
@@ -193,15 +249,24 @@ static void structured_bam_record(structured_bam_t *out, const mm_idx_t *mi,
     uint32_t de_bits;
     char rounded[16];
     (void)rep_len;
-    if (!r->p || r->rid < 0 || (uint32_t)r->rid >= mi->n_seq || r->rs < 0)
-        shared_error("BAM transport requires mapped CIGAR records", out->path);
-    if (opt_flag & (MM_F_COPY_COMMENT | MM_F_LONG_CIGAR))
-        shared_error("unsupported flags for fixed TRACS BAM transport", out->path);
+    if (!r->p || r->rid < 0 || (uint32_t)r->rid >= mi->n_seq || r->rs < 0) {
+        sb_fail(out, "BAM transport requires mapped CIGAR records");
+        return;
+    }
+    if (opt_flag & (MM_F_COPY_COMMENT | MM_F_LONG_CIGAR)) {
+        sb_fail(out, "unsupported flags for fixed TRACS BAM transport");
+        return;
+    }
     if (r->rev) flag |= 0x10;
     if (r->parent != r->id) flag |= 0x100;
     else if (!r->sam_pri) flag |= 0x800;
     if (n_seg > 1) {
-        next = sb_primary(n_regss[(seg_idx + 1) % n_seg], regss[(seg_idx + 1) % n_seg]);
+        int mate = (seg_idx + 1) % n_seg;
+        next = sb_primary(n_regss[mate], regss[mate]);
+        if (!next && n_regss[mate]) {
+            sb_fail(out, "native fragment has no primary alignment");
+            return;
+        }
         if (r->proper_frag) flag |= 2;
         if (seg_idx == 0) flag |= 0x40;
         else if (seg_idx == n_seg - 1) flag |= 0x80;
@@ -222,17 +287,22 @@ static void structured_bam_record(structured_bam_t *out, const mm_idx_t *mi,
     clip[1] = r->rev ? r->qs : t->l_seq - r->qe;
     clip_op = (((flag & 0x800) || ((flag & 0x100) && (opt_flag & MM_F_SECONDARY_SEQ))) && !(opt_flag & MM_F_SOFTCLIP)) ? 5 : 4;
     n_cigar = r->p->n_cigar + (clip[0] > 0) + (clip[1] > 0);
-    if (clip[0] < 0 || clip[1] < 0 || n_cigar > 65535)
-        shared_error("unsupported CIGAR for short-read BAM transport", out->path);
+    if (clip[0] < 0 || clip[1] < 0 || n_cigar > 65535) {
+        sb_fail(out, "unsupported CIGAR for short-read BAM transport");
+        return;
+    }
     if ((flag & 0x900) == 0 || (opt_flag & MM_F_SOFTCLIP)) { qstart = 0; qlen = t->l_seq; }
     else if ((flag & 0x100) && !(opt_flag & MM_F_SECONDARY_SEQ)) { qstart = 0; qlen = 0; }
     else { qstart = r->qs; qlen = r->qe - r->qs; }
     name_len = n_seg > 1 ? (size_t)mm_qname_len(t->name) : strlen(t->name);
-    if (name_len == 0 || name_len >= 255 || qlen < 0)
-        shared_error("invalid BAM name or sequence length", out->path);
+    if (name_len == 0 || name_len >= 255 || qlen < 0) {
+        sb_fail(out, "invalid BAM name or sequence length");
+        return;
+    }
     data_len = name_len + 1 + 4 * (size_t)n_cigar + ((size_t)qlen + 1) / 2 + qlen + 14;
-    if (data_len > INT32_MAX - 32) shared_error("BAM record too large", out->path);
-    data = shared_alloc(data_len, 1);
+    if (data_len > INT32_MAX - 32) { sb_fail(out, "BAM record too large"); return; }
+    data = calloc(data_len, 1);
+    if (!data) { sb_fail(out, "cannot allocate BAM record"); return; }
     memcpy(data, t->name, name_len);
     offset = name_len + 1;
     if (clip[0]) { sb_u32(data + offset, (uint32_t)clip[0] << 4 | clip_op); offset += 4; }
@@ -256,7 +326,7 @@ static void structured_bam_record(structured_bam_t *out, const mm_idx_t *mi,
     memcpy(&de_bits, &de, sizeof(de_bits));
     memcpy(data + offset, "def", 3); offset += 3;
     sb_u32(data + offset, de_bits); offset += 4;
-    if (offset != data_len) shared_error("BAM record length mismatch", out->path);
+    if (offset != data_len) { free(data); sb_fail(out, "BAM record length mismatch"); return; }
     sb_integer(out, (uint32_t)(32 + data_len));
     sb_integer(out, r->rid); sb_integer(out, r->rs);
     sb_integer(out, sb_bin(r->rs, r->re) << 16 | r->mapq << 8 | (uint32_t)(name_len + 1));

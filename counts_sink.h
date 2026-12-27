@@ -27,7 +27,8 @@ static counts_sink_t counts_open(faidx_t *fai, bam_hdr_t *h, int valid_mode)
     size_t total = 0;
     int i, j, nf;
     char *path, header[256], dict[192];
-    unsigned char magic[10] = {0x93,'N','U','M','P','Y',1,0,0,0};
+    /* Publish a readable NumPy header only after the input and stdout succeeded. */
+    unsigned char magic[10] = {0,'N','U','M','P','Y',1,0,0,0};
     memset(&s, 0, sizeof(s));
     s.fd = -1;
     if (!prefix && !fd_env) return s;
@@ -92,6 +93,13 @@ static counts_sink_t counts_open(faidx_t *fai, bam_hdr_t *h, int valid_mode)
     return s;
 }
 
+static int counts_reference_ok(const char *ref, int actual, uint32_t expected)
+{
+    if (ref && actual >= 0 && (uint32_t)actual == expected) return 1;
+    fprintf(stderr, "Incomplete reference read (expected %u, received %d)\n", expected, ref ? actual : -1);
+    return 0;
+}
+
 static void counts_put(counts_sink_t *s, const paux_t *aux, int tid, int pos, char ref)
 {
     int i, previous = -1;
@@ -109,9 +117,10 @@ static void counts_put(counts_sink_t *s, const paux_t *aux, int tid, int pos, ch
     }
 }
 
-static void counts_close(counts_sink_t *s)
+static void counts_close(counts_sink_t *s, int complete)
 {
     if (s->fd < 0) return;
+    if (complete) *(unsigned char*)s->mapping = 0x93;
     if ((s->sync_disk && msync(s->mapping, s->bytes, MS_SYNC)) || munmap(s->mapping, s->bytes) || close(s->fd)) counts_fail("close counts");
     free(s->offset);
 }

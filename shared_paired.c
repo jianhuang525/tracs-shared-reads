@@ -3,10 +3,46 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <zlib.h>
+
+/* The same lock protects queue transitions and the first error. A failure
+ * must wake both a producer waiting for space and any idle writers. */
+static pthread_mutex_t writer_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t writer_changed = PTHREAD_COND_INITIALIZER;
+static const char *failure_message, *failure_path;
+
+static void shared_worker_error(const char *message, const char *path)
+{
+    pthread_mutex_lock(&writer_mutex);
+    if (!failure_message) {
+        failure_message = message;
+        failure_path = path;
+    }
+    pthread_cond_broadcast(&writer_changed);
+    pthread_mutex_unlock(&writer_mutex);
+}
+
+static int shared_failed(void)
+{
+    int failed;
+    pthread_mutex_lock(&writer_mutex);
+    failed = failure_message != NULL;
+    pthread_mutex_unlock(&writer_mutex);
+    return failed;
+}
+
+/* Main thread only. Worker diagnostics refer to literals or retained targets. */
+static void check_worker_errors(const char *context)
+{
+    if (!shared_failed()) return;
+    fprintf(stderr, "[shared] ERROR %s: %s (%s)\n", failure_message, failure_path, context);
+    exit(EXIT_FAILURE);
+}
 
 static void shared_error(const char *message, const char *path)
 {
+    check_worker_errors("incomplete output");
     fprintf(stderr, "[shared] ERROR %s: %s\n", message, path);
     exit(EXIT_FAILURE);
 }
@@ -18,8 +54,37 @@ static void *shared_alloc(size_t count, size_t size)
     return p;
 }
 
+/* The pipeline scheduler examines every slot. Hold its mutex until all
+ * workers exist, or let the created prefix exit without running a step. */
+static void shared_launch(pthread_t *tid, int count, void *(*worker)(void*),
+                          void *slots, size_t stride, pthread_mutex_t *gate, int *workers)
+{
+    int i, started = 0;
+    if (shared_failed()) return;
+    if (!tid) {
+        shared_worker_error("out of memory", "worker handles");
+        return;
+    }
+    if (gate) pthread_mutex_lock(gate);
+    for (; started < count; ++started)
+        if (pthread_create(&tid[started], NULL, worker, (char*)slots + stride * started))
+            break;
+    if (started < count) shared_worker_error("cannot start worker thread", "pthread_create");
+    if (gate) {
+        if (started < count) *workers = 0;
+        pthread_mutex_unlock(gate);
+    }
+    for (i = 0; i < started; ++i)
+        if (pthread_join(tid[i], NULL)) shared_error("cannot join worker", "pthread_join");
+}
+
+#include "kthread.c"
+
 typedef struct {
     char *reference, *sam;
+    dev_t device;
+    ino_t inode;
+    off_t size;
 } shared_target_t;
 
 typedef struct {
@@ -34,15 +99,13 @@ typedef struct {
     pipeline_t *pipeline;
     step_t *step;
     shared_batch_t *batch;
-    const char *path;
+    shared_target_t *target;
     uint64_t number;
     int reference;
     int *sources;
 } shared_job_t;
 
 typedef struct {
-    pthread_mutex_t mutex;
-    pthread_cond_t ready, space;
     shared_job_t *pending;
     int stop;
     double write_seconds;
@@ -70,6 +133,7 @@ static shared_target_t *read_targets(const char *manifest, int *n_targets)
             targets = realloc(targets, capacity * sizeof(*targets));
             if (!targets) shared_error("out of memory", manifest);
         }
+        targets[*n_targets] = (shared_target_t){0};
         targets[*n_targets].reference = strdup(line);
         targets[*n_targets].sam = strdup(tab);
         if (!targets[*n_targets].reference || !targets[*n_targets].sam)
@@ -84,6 +148,13 @@ static shared_target_t *read_targets(const char *manifest, int *n_targets)
 
 #include "routing.c"
 #include "structured_bam.h"
+
+static void check_reference_reader(const mm_idx_reader_t *reader, const char *path)
+{
+    if (!reader) shared_error("cannot open reference", path);
+    if (reader->is_idx ? !reader->fp.idx : !reader->fp.seq)
+        shared_error("cannot open reference stream", path);
+}
 
 static void release_batch(shared_batch_t *batch)
 {
@@ -129,7 +200,10 @@ static void sketch_shared_fragment(void *data, long i, int tid)
             mm_bseq1_t scratch = s->seq[off+j];
             scratch.seq = strdup(scratch.seq);
             scratch.qual = NULL;
-            if (!scratch.seq) shared_error("out of memory", "shared sketch reverse complement");
+            if (!scratch.seq) {
+                shared_worker_error("out of memory", "shared sketch reverse complement");
+                return;
+            }
             mm_revcomp_bseq(&scratch);
             qseqs[j] = scratch.seq;
         }
@@ -153,21 +227,23 @@ static void sketch_shared_fragment(void *data, long i, int tid)
     }
 }
 
-static void write_job(shared_job_t *job)
+/* A cancelled job still owns its step and a reference to the batch. */
+static void finish_job(shared_job_t *job, structured_bam_t *output)
 {
     pipeline_t *p = job->pipeline;
     step_t *s = job->step;
     int i, j, k;
-    /* Opening one gzip member per job bounds descriptors independently of refs. */
-    structured_bam_t *output = structured_bam_append(job->path);
     for (k = 0; k < s->n_frag; ++k) {
         int start = s->seg_off[k], end = start + s->n_seg[k];
-        for (i = start; i < end; ++i) {
+        for (i = start; output && !output->failed && i < end; ++i) {
             mm_bseq1_t output_seq = s->seq[i];
             if (job->batch->sam_sequences[job->sources[i]]) output_seq.seq = job->batch->sam_sequences[job->sources[i]];
-            for (j = 0; j < s->n_reg[i]; ++j) {
+            for (j = 0; j < s->n_reg[i] && !output->failed; ++j) {
                 const mm_reg1_t *r = &s->reg[i][j];
-                assert(!r->sam_pri || r->id == r->parent);
+                if (r->sam_pri && r->id != r->parent) {
+                    sb_fail(output, "invalid primary record");
+                    break;
+                }
                 if ((p->opt->flag & MM_F_NO_PRINT_2ND) && r->id != r->parent) continue;
                 /* Same mapped-hit branch and argument order as native map.c. */
                 structured_bam_record(output, p->mi, &output_seq, i-start, j, s->n_seg[k],
@@ -180,13 +256,14 @@ static void write_job(shared_job_t *job)
             free(s->reg[i]);
         }
     }
-    structured_bam_close(output);
+    if (output) structured_bam_close(output);
     free(s->reg);
     free(s->n_reg);
     free(s->seq); /* metadata only: strings belong to the retained shared batch */
     free(s);
     free(job->sources);
     release_batch(job->batch);
+    free(job);
 }
 
 static void *writer_thread(void *data)
@@ -195,29 +272,74 @@ static void *writer_thread(void *data)
     for (;;) {
         shared_job_t *job;
         double started;
-        pthread_mutex_lock(&queue->mutex);
-        while (!queue->pending && !queue->stop) pthread_cond_wait(&queue->ready, &queue->mutex);
-        if (!queue->pending && queue->stop) {
-            pthread_mutex_unlock(&queue->mutex);
+        pthread_mutex_lock(&writer_mutex);
+        while (!queue->pending && !queue->stop && !failure_message)
+            pthread_cond_wait(&writer_changed, &writer_mutex);
+        if (!queue->pending) {
+            pthread_mutex_unlock(&writer_mutex);
             break;
         }
         job = queue->pending;
         queue->pending = NULL;
-        pthread_cond_signal(&queue->space);
-        pthread_mutex_unlock(&queue->mutex);
+        pthread_cond_broadcast(&writer_changed);
+        pthread_mutex_unlock(&writer_mutex);
+        uint64_t number = job->number;
+        int reference = job->reference;
         started = realtime();
-        write_job(job);
+        /* One open member per job bounds descriptors independently of refs. */
+        finish_job(job, shared_failed() ? NULL : structured_bam_append(job->target));
         queue->write_seconds += realtime() - started;
-        fprintf(stderr, "[shared] batch=%llu reference=%d write_seconds=%.3f\n",
-                (unsigned long long)job->number, job->reference, realtime()-started);
-        free(job);
+        if (!shared_failed())
+            fprintf(stderr, "[shared] batch=%llu reference=%d write_seconds=%.3f\n",
+                    (unsigned long long)number, reference, realtime()-started);
     }
     return NULL;
 }
 
+static int start_writers(pthread_t *writers, shared_queue_t *queues, int count)
+{
+    int i;
+    for (i = 0; i < count; ++i) {
+        if (pthread_create(&writers[i], NULL, writer_thread, &queues[i])) {
+            shared_worker_error("cannot start writer thread", "pthread_create");
+            break;
+        }
+    }
+    return i;
+}
+
+static int queue_job(shared_queue_t *queue, shared_job_t *job)
+{
+    int accepted;
+    pthread_mutex_lock(&writer_mutex);
+    while (queue->pending && !failure_message && !queue->stop) pthread_cond_wait(&writer_changed, &writer_mutex);
+    accepted = !failure_message && !queue->stop;
+    if (accepted) {
+        queue->pending = job;
+        pthread_cond_broadcast(&writer_changed);
+    }
+    pthread_mutex_unlock(&writer_mutex);
+    return accepted;
+}
+
+static double stop_writers(pthread_t *writers, shared_queue_t *queues, int started)
+{
+    int i;
+    double elapsed = 0;
+    pthread_mutex_lock(&writer_mutex);
+    for (i = 0; i < started; ++i) queues[i].stop = 1;
+    pthread_cond_broadcast(&writer_changed);
+    pthread_mutex_unlock(&writer_mutex);
+    for (i = 0; i < started; ++i) {
+        if (pthread_join(writers[i], NULL)) shared_error("cannot join writer", "pthread_join");
+        elapsed += queues[i].write_seconds;
+    }
+    return elapsed;
+}
+
 int main(int argc, char **argv)
 {
-    int i, j, n_refs, n_reads, n_writers, map_threads;
+    int i, j, n_refs, n_reads, n_writers, started_writers, map_threads;
     long threads;
     char *end;
     uint64_t batches = 0, records = 0;
@@ -255,12 +377,6 @@ int main(int argc, char **argv)
     if (map_threads < 1) map_threads = 1;
     writers = shared_alloc(n_writers, sizeof(*writers));
     queues = shared_alloc(n_writers, sizeof(*queues));
-    for (i = 0; i < n_writers; ++i) {
-        if (pthread_mutex_init(&queues[i].mutex, NULL) != 0 ||
-            pthread_cond_init(&queues[i].ready, NULL) != 0 ||
-            pthread_cond_init(&queues[i].space, NULL) != 0)
-            shared_error("cannot initialize writer queue", "pthread");
-    }
     mates[0] = argv[2]; mates[1] = argv[3];
     targets = read_targets(argv[4], &n_refs);
     mm_realtime0 = realtime();
@@ -284,8 +400,9 @@ int main(int argc, char **argv)
         double started = realtime();
         mm_idx_reader_t *reader = mm_idx_reader_open(targets[i].reference, &index_options, NULL);
         mm_idx_t *index;
-        if (!reader) shared_error("cannot open reference", targets[i].reference);
+        check_reference_reader(reader, targets[i].reference);
         index = mm_idx_reader_read(reader, (int)threads);
+        check_worker_errors("cannot build index");
         if (!index || (index->flag & MM_I_NO_SEQ) || !mm_idx_reader_eof(reader))
             shared_error("expected one sequence-bearing index", targets[i].reference);
         mm_idx_reader_close(reader);
@@ -296,7 +413,7 @@ int main(int argc, char **argv)
         pipelines[i].n_threads = map_threads;
         pipelines[i].n_fp = 2;
         pipelines[i].mini_batch_size = base_options.mini_batch_size;
-        structured_bam_header(index, targets[i].sam, argc, argv);
+        structured_bam_header(index, &targets[i], argc, argv);
         fprintf(stderr, "[shared] reference=%d index_seconds=%.3f\n", i+1, realtime()-started);
     }
     fprintf(stderr, "[shared] index_total_seconds=%.3f\n", realtime()-index_started);
@@ -316,10 +433,8 @@ int main(int argc, char **argv)
             route_init_seconds, (unsigned long long)kh_size(router.keys), (unsigned long long)router.n);
     reads = open_bseqs(2, mates);
     if (!reads) shared_error("cannot open paired reads", mates[0]);
-    for (i = 0; i < n_writers; ++i)
-        if (pthread_create(&writers[i], NULL, writer_thread, &queues[i]) != 0)
-            shared_error("cannot start writer thread", "pthread_create");
-    for (;;) {
+    started_writers = start_writers(writers, queues, n_writers);
+    while (!shared_failed()) {
         double started = realtime();
         shared_batch_t *batch;
         seq = mm_bseq_read_frag2(2, reads, base_options.mini_batch_size, 1, 0, &n_reads);
@@ -355,6 +470,7 @@ int main(int argc, char **argv)
         started = realtime();
         kt_for(map_threads, sketch_shared_fragment, &sketch, original.n_frag);
         sketch_seconds += realtime() - started;
+        if (shared_failed()) goto release_step;
         started = realtime();
         memset(seen, 0, n_refs * sizeof(*seen));
         for (f = 0; f < original.n_frag; ++f) {
@@ -387,7 +503,7 @@ int main(int argc, char **argv)
             shared_job_t *job;
             mm128_v *compact_minimizers;
             candidates_total += candidates[i].n;
-            if (!candidates[i].n) { free(candidates[i].a); continue; }
+            if (!candidates[i].n || shared_failed()) { free(candidates[i].a); continue; }
             job = shared_alloc(1, sizeof(*job));
             step = shared_compact_step(&pipelines[i], &original, &candidates[i], &job->sources);
             compact_minimizers = shared_alloc(step->n_frag, sizeof(*compact_minimizers));
@@ -409,39 +525,25 @@ int main(int argc, char **argv)
             for (j = 0; j < map_threads; ++j) mm_tbuf_destroy(step->buf[j]);
             free(step->buf); step->buf = NULL;
             job->pipeline = &pipelines[i]; job->step = step; job->batch = batch;
-            job->path = targets[i].sam; job->number = batches; job->reference = i+1;
+            job->target = &targets[i]; job->number = batches; job->reference = i+1;
             __sync_add_and_fetch(&batch->users, 1);
             started = realtime();
-            pthread_mutex_lock(&queue->mutex);
-            while (queue->pending) pthread_cond_wait(&queue->space, &queue->mutex);
-            queue->pending = job;
-            pthread_cond_signal(&queue->ready);
-            pthread_mutex_unlock(&queue->mutex);
+            if (!queue_job(queue, job)) finish_job(job, NULL);
             wait_seconds += realtime()-started;
         }
+release_step:
         for (j = 0; j < map_threads; ++j) mm_tbuf_destroy(original.buf[j]);
         free(original.buf); free(original.reg); free(original.n_reg); free(original.seq);
         free(candidates);
         }
         release_batch(batch);
     }
-    for (i = 0; i < n_writers; ++i) {
-        pthread_mutex_lock(&queues[i].mutex);
-        queues[i].stop = 1;
-        pthread_cond_signal(&queues[i].ready);
-        pthread_mutex_unlock(&queues[i].mutex);
-    }
-    for (i = 0; i < n_writers; ++i) {
-        if (pthread_join(writers[i], NULL) != 0) shared_error("cannot join writer", "pthread_join");
-        write_seconds += queues[i].write_seconds;
-        pthread_mutex_destroy(&queues[i].mutex);
-        pthread_cond_destroy(&queues[i].ready);
-        pthread_cond_destroy(&queues[i].space);
-    }
+    write_seconds = stop_writers(writers, queues, started_writers);
     free(writers); free(queues);
     mm_bseq_close(reads[0]); mm_bseq_close(reads[1]); free(reads);
+    check_worker_errors("incomplete BAM outputs");
     for (i = 0; i < n_refs; ++i) {
-        structured_bam_finish(targets[i].sam);
+        structured_bam_finish(&targets[i]);
         free(pipelines[i].str.s);
         mm_idx_destroy((mm_idx_t*)pipelines[i].mi);
         free(targets[i].reference); free(targets[i].sam);

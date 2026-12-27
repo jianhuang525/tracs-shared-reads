@@ -14,6 +14,55 @@ def replace_once(text, old, new):
     return text.replace(old, new, 1)
 
 
+def checked_index(text):
+    """Keep prebuilt indexes usable, but never accept a short field as EOF."""
+    # is_idx holds a file size before assignment to the reader's Boolean flag.
+    text = replace_once(text, "r->is_idx = is_idx;", "r->is_idx = is_idx != 0;")
+    prefix, body = text.split("mm_idx_t *mm_idx_load(FILE *fp)", 1)
+    body, suffix = body.split("int64_t mm_idx_is_idx(", 1)
+    # The first two reads (magic, header) already check their full lengths.
+    fields = [("&l", 1, "1"), ("s->name", 1, "l"), ("&s->len", 4, "1"),
+              ("&b->n", 4, "1"), ("b->p", 8, "b->n"), ("&size", 4, "1"),
+              ("x", 8, "2"), ("mi->S", 4, "(sum_len + 7) / 8")]
+    for dest, width, count in fields:
+        read = f"fread({dest}, {width}, {count}, fp)"
+        guard = f"{read} != (size_t)({count})"
+        if dest in ("s->name", "b->p", "mi->S"):
+            guard = f"({count}) && (!{dest} || {guard})"
+        if dest == "&b->n":
+            guard += " || b->n < 0"
+        body = replace_once(body, read + ";", f"if ({guard}) goto incomplete;")
+    body = replace_once(body, "\treturn mi;\n}", "\treturn mi;\nincomplete:\n"
+                        "\tmm_idx_destroy(mi);\n\treturn NULL;\n}")
+    return prefix + "mm_idx_t *mm_idx_load(FILE *fp)" + body + "int64_t mm_idx_is_idx(" + suffix
+
+
+def checked_kthread(text):
+    # Link these checked implementations into the private executable only.
+    # index.c also calls these symbols, so keep the upstream void signatures.
+    text = replace_once(text,
+        "\t\tfor (i = 0; i < n_threads; ++i) pthread_create(&tid[i], 0, ktf_worker, &t.w[i]);\n"
+        "\t\tfor (i = 0; i < n_threads; ++i) pthread_join(tid[i], 0);",
+        "\t\tshared_launch(tid, n_threads, ktf_worker, t.w, sizeof(*t.w), NULL, NULL);")
+    text = replace_once(text,
+        "\tfor (i = 0; i < n_threads; ++i) pthread_create(&tid[i], 0, ktp_worker, &aux.workers[i]);\n"
+        "\tfor (i = 0; i < n_threads; ++i) pthread_join(tid[i], 0);",
+        "\tshared_launch(tid, n_threads, ktp_worker, aux.workers, sizeof(*aux.workers), &aux.mutex, &aux.n_workers);")
+    text = replace_once(text, "\t\t// test whether we can kick off the job with this worker\n\t\tpthread_mutex_lock(&p->mutex);",
+        "\t\tpthread_mutex_lock(&p->mutex);\n"
+        "\t\tif (!p->n_workers) { pthread_mutex_unlock(&p->mutex); return NULL; }")
+    text = replace_once(text,
+        "\tpthread_mutex_init(&aux.mutex, 0);\n\tpthread_cond_init(&aux.cv, 0);",
+        '\tif (pthread_mutex_init(&aux.mutex, 0) || pthread_cond_init(&aux.cv, 0)) {\n'
+        '\t\tshared_worker_error("cannot initialize pipeline", "pthread"); return;\n\t}')
+    for name in ("ktf_worker_t", "ktp_worker_t"):
+        text = replace_once(text, f"calloc(n_threads, sizeof({name}));", f"shared_alloc(n_threads, sizeof({name}));")
+    text = replace_once(text,
+        "\t\tif (min > t->w[i].i) min = t->w[i].i, min_i = i;",
+        "\t\tif (min > (k = __atomic_load_n(&t->w[i].i, __ATOMIC_RELAXED))) min = k, min_i = i;")
+    return text
+
+
 def build_shared(baseline_version, build_dir, threads, source_archive=None):
     match = re.fullmatch(r"(\d+\.\d+(?:\.\d+)?)(?:-r\d+)?", baseline_version)
     if match is None:
@@ -58,7 +107,8 @@ def build_shared(baseline_version, build_dir, threads, source_archive=None):
         "\t\t\tif (n_read > 0)\n")
     (source / "bseq.c").write_text(bseq)
     index_source = source / "index.c"
-    index_source.write_text(index_source.read_text() + r"""
+    index_text = checked_index(index_source.read_text())
+    index_source.write_text(index_text + r"""
 /* Enumerate exactly the keys accepted by mm_idx_get, including frequent keys. */
 void mm_idx_foreach_key(const mm_idx_t *mi, void (*visit)(uint64_t, void*), void *data)
 {
@@ -85,6 +135,26 @@ void mm_idx_foreach_key(const mm_idx_t *mi, void (*visit)(uint64_t, void*), void
     if version != baseline_version:
         raise RuntimeError(f"Source version {version} differs from baseline {baseline_version}")
 
+    shared_source = build_dir / "minimap2_shared.c"
+    shared_source.write_text(shared_translation_unit(source))
+    # Match the active SAM->BAM converter's uracil policy (modern: T; old: N).
+    probe_sam = b"@HD\tVN:1.6\n@SQ\tSN:probe\tLN:10\nprobe\t0\tprobe\t1\t60\t2M\t*\t0\t0\tUu\tII\n"
+    probe_bam = subprocess.check_output(["samtools", "view", "-b", "-"], input=probe_sam)
+    probe_sequence = subprocess.check_output(["samtools", "view", "-"], input=probe_bam).split(b"\t")[9]
+    if probe_sequence not in (b"TT", b"NN"):
+        raise RuntimeError(f"Unsupported SAM-to-BAM uracil policy: {probe_sequence!r}")
+    bam_u_code = 8 if probe_sequence == b"TT" else 15
+    (build_dir / "samtools-transport.txt").write_text(
+        subprocess.check_output(["samtools", "--version"]).decode("utf-8", errors="replace") + f"uracil_code={bam_u_code}\n")
+    binary = build_dir / "minimap2-tracs-shared"
+    subprocess.run(cc + ["-O2", "-Wall", "-DHAVE_KALLOC", f"-DTRACS_BAM_U_CODE={bam_u_code}", f'-DTRACS_MM_VERSION="{version}"',
+                         "-I", source, "-I", zlib_source, shared_source, source / "libminimap2.a",
+                         "-o", binary, "-lm", zlib_library, "-lpthread"], check=True)
+    (build_dir / "source-version.txt").write_text(f"baseline={baseline_version}\ncompiled={version}\n")
+    return binary
+
+
+def shared_translation_unit(source):
     mapping = (source / "map.c").read_text()
     # Capture the native index lookup's empty result without a second lookup.
     # Keep all frequency filtering and re-seeding in the upstream function.
@@ -94,7 +164,8 @@ void mm_idx_foreach_key(const mm_idx_t *mi, void (*visit)(uint64_t, void*), void
         "\tm = mm_seed_collect_all(km, mi, mv, &n_m0);",
         "\tm = mm_seed_collect_all(km, mi, mv, &n_m0);\n"
         "\tshared_zero_index_seeds = n_m0 == 0;")
-    declarations = ("static const mm128_v *shared_batch_minimizers;\n"
+    declarations = ("static void shared_worker_error(const char*, const char*);\n"
+                    "static const mm128_v *shared_batch_minimizers;\n"
                     "static uint64_t *shared_thread_zero;\n"
                     "static __thread const mm128_v *shared_query_minimizers;\n"
                     "static __thread uint64_t *shared_zero_counter;\n"
@@ -137,6 +208,8 @@ void mm_idx_foreach_key(const mm_idx_t *mi, void (*visit)(uint64_t, void*), void
     setup = after[start:end]
     if "mm_qname_same" not in setup or "s->buf" not in setup:
         raise RuntimeError("Unsupported minimap2 batch setup")
+    # The caller validates exactly two entries per pair before this step.
+    setup = replace_once(setup, "!mm_qname_same(s->seq[i-1].name, s->seq[i].name)", "i % 2 == 0")
     setup = ("static void prepare_shared_step(pipeline_t *p, step_t *s, int frag_mode)\n"
              "{\n\tint i, j;\n" +
              "".join(line.removeprefix("\t\t") for line in setup.splitlines(keepends=True)) +
@@ -153,31 +226,16 @@ void mm_idx_foreach_key(const mm_idx_t *mi, void (*visit)(uint64_t, void*), void
            "\t\t\tmm_bseq1_t scratch = s->seq[off + j];\n"
            "\t\t\tscratch.seq = strdup(scratch.seq);\n"
            "\t\t\tscratch.qual = NULL;\n"
-           "\t\t\tif (!scratch.seq) { perror(\"[shared] scratch allocation\"); exit(EXIT_FAILURE); }\n"
+           '\t\t\tif (!scratch.seq) { shared_worker_error("scratch allocation", "mapping"); return; }\n'
            "\t\t\tmm_revcomp_bseq(&scratch);\n"
            "\t\t\tqseqs[j] = scratch.seq;\n\t\t}")
     before = replace_once(before, old, new)
     before = replace_once(before, "\t\t\tmm_revcomp_bseq(&s->seq[off + j]);",
                           "\t\t\tfree((void*)qseqs[j]);")
-    shared_source = build_dir / "minimap2_shared.c"
     extension = Path(__file__).with_name("shared_paired.c").read_text()
+    extension = replace_once(extension, '#include "kthread.c"', checked_kthread((source / "kthread.c").read_text()))
     extension = extension.replace('#include "routing.c"', Path(__file__).with_name("routing.c").read_text())
     bam_header = Path(__file__).with_name("structured_bam.h")
     if bam_header.is_file():
         extension = extension.replace('#include "structured_bam.h"', bam_header.read_text())
-    shared_source.write_text(before + setup + "static void *worker_pipeline(" + after + "\n" + extension)
-    # Match the active SAM->BAM converter's uracil policy (modern: T; old: N).
-    probe_sam = b"@HD\tVN:1.6\n@SQ\tSN:probe\tLN:10\nprobe\t0\tprobe\t1\t60\t2M\t*\t0\t0\tUu\tII\n"
-    probe_bam = subprocess.check_output(["samtools", "view", "-b", "-"], input=probe_sam)
-    probe_sequence = subprocess.check_output(["samtools", "view", "-"], input=probe_bam).split(b"\t")[9]
-    if probe_sequence not in (b"TT", b"NN"):
-        raise RuntimeError(f"Unsupported SAM-to-BAM uracil policy: {probe_sequence!r}")
-    bam_u_code = 8 if probe_sequence == b"TT" else 15
-    (build_dir / "samtools-transport.txt").write_text(
-        subprocess.check_output(["samtools", "--version"]).decode("utf-8", errors="replace") + f"uracil_code={bam_u_code}\n")
-    binary = build_dir / "minimap2-tracs-shared"
-    subprocess.run(cc + ["-O2", "-Wall", "-DHAVE_KALLOC", f"-DTRACS_BAM_U_CODE={bam_u_code}", f'-DTRACS_MM_VERSION="{version}"',
-                         "-I", source, "-I", zlib_source, shared_source, source / "libminimap2.a",
-                         "-o", binary, "-lm", zlib_library, "-lpthread"], check=True)
-    (build_dir / "source-version.txt").write_text(f"baseline={baseline_version}\ncompiled={version}\n")
-    return binary
+    return before + setup + "static void *worker_pipeline(" + after + "\n" + extension

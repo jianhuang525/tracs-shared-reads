@@ -3,10 +3,11 @@ from contextlib import contextmanager
 import gzip
 import inspect
 import io
-import json
 from pathlib import Path
 import time
 from types import SimpleNamespace
+
+from runner_io import atomic_json
 
 
 STAGES = ("import", "sort_view", "pileup", "pileup_gzip", "pileup_read_parse", "counts_array_load",
@@ -86,4 +87,4 @@ class PostProfile:
         self.data["seconds"]["worker_total"] = end - self.started
         self.data["scientific_output_bytes"] = sum(item.stat().st_size for item in Path(output).iterdir()
                                                     if item.is_file())
-        Path(path).write_text(json.dumps(self.data, indent=2) + "\n")
+        atomic_json(path, self.data)

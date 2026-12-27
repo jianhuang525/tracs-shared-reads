@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 
+from runner_io import check_published
+
 
 def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -144,17 +146,14 @@ def main():
 
     def request_stop(signum, frame):
         nonlocal stop_signal
-        stop_signal = signum
+        if not stop_signal:
+            stop_signal = signum
 
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, request_stop)
-    state = "running"
     try:
-        save_state(root, rows, identity, state)
-        while active or next_sample < len(samples):
-            if stop_signal:
-                state = "interrupted"
-                break
+        save_state(root, rows, identity, "running")
+        while not stop_signal and (active or next_sample < len(samples)):
             while len(active) < args.jobs and next_sample < len(samples) and not stop_signal:
                 index = next_sample
                 sample, r1, r2 = samples[index]
@@ -165,48 +164,54 @@ def main():
                            "--output", rows[index]["output"], "--work-dir", str(root / "align_work"),
                            "--threads", str(args.threads), "--reference-jobs", str(args.reference_jobs),
                            "--counts-mode", "structured", "--postprocess-mode", "fast", "--keep-all"]
-                with Path(rows[index]["log"]).open("xb") as log:
-                    process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
-                                               start_new_session=True)
-                # Register immediately so any following error still terminates this group.
-                active[index] = process
-                identity["children"][sample] = {"pid": process.pid, "pgid": process.pid,
-                                                "command": command}
+                try:
+                    with Path(rows[index]["log"]).open("xb") as log:
+                        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT,
+                                                   start_new_session=True)
+                        # Register before even closing the log can raise.
+                        active[index] = process
+                        identity["children"][sample] = {"pid": process.pid, "pgid": process.pid,
+                                                        "command": command}
+                except Exception:
+                    if index not in active:
+                        rows[index].update(state="failed", finished_at=timestamp())
+                        identity["launch_failed_sample"] = sample
+                    raise
                 child = process_identity(process.pid)
                 identity["children"][sample] = {**child, "command": command}
                 rows[index].update(child, state="running", started_at=timestamp())
                 next_sample += 1
-                save_state(root, rows, identity, state)
+                save_state(root, rows, identity, "running")
             for index, process in list(active.items()):
+                if stop_signal:
+                    break
                 code = process.poll()
+                if stop_signal:
+                    break
                 if code is None:
                     continue
                 # Also collect any orphaned mapper/workers left by a failed align.
                 stop_groups([process.pid])
                 sample = samples[index][0]
-                complete = (root / "align_work" / sample / "align.complete").is_file()
-                linked = (root / "align_out" / sample).is_symlink()
-                success = code == 0 and complete and linked
-                if code == 0 and not success:
-                    with Path(rows[index]["log"]).open("a") as log:
-                        log.write("\nBatch check failed: missing align.complete or output link.\n")
-                    code = 1
-                rows[index].update(state="complete" if success else "failed",
+                if code == 0:
+                    try:
+                        check_published(root / "align_out" / sample, root / "align_work" / sample, sample)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        with Path(rows[index]["log"]).open("a") as log:
+                            log.write(f"\nBatch check failed: {exc}\n")
+                        code = 1
+                rows[index].update(state="complete" if code == 0 else "failed",
                                    exit_code=code, finished_at=timestamp())
                 identity["children"][sample]["exit_code"] = code
                 del active[index]
-                save_state(root, rows, identity, state)
-            if active:
+                save_state(root, rows, identity, "running")
+            if active and not stop_signal:
                 time.sleep(0.2)
-        if state != "interrupted":
-            state = "failed" if any(row["state"] == "failed" for row in rows) else "complete"
     except KeyboardInterrupt:
-        stop_signal = signal.SIGINT
-        state = "interrupted"
+        request_stop(signal.SIGINT, None)
     except BaseException as exception:
         error = exception
         identity["error"] = f"{type(exception).__name__}: {exception}"
-        state = "failed"
     finally:
         stop_groups([process.pid for process in active.values()])
         for index, process in active.items():
@@ -218,12 +223,21 @@ def main():
             if row["state"] == "pending":
                 row.update(state="cancelled", finished_at=timestamp())
         identity["finished_at"] = timestamp()
-        identity["stop_signal"] = stop_signal
+        # Freeze one decision after cleanup. A later signal during the final
+        # write or print must not change just the process exit status.
+        terminal_signal = stop_signal
+        if terminal_signal:
+            state, exit_code = "interrupted", 128 + terminal_signal
+        elif error is not None or any(row["state"] != "complete" for row in rows):
+            state, exit_code = "failed", 1
+        else:
+            state, exit_code = "complete", 0
+        identity.update(stop_signal=terminal_signal, exit_code=exit_code)
         save_state(root, rows, identity, state)
     if error is not None:
         print(identity["error"], file=sys.stderr)
     print(f"Batch {state}: {root / 'status.tsv'}", flush=True)
-    return 128 + stop_signal if stop_signal else (0 if state == "complete" else 1)
+    return exit_code
 
 
 if __name__ == "__main__":

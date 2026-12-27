@@ -6,9 +6,9 @@ TRACS Shared Reads accelerates multi-reference metagenomic strain alignment for 
 
 The workflow example below builds a native TRACS reference database from a user-supplied genome panel (illustrated with 377 reference genomes) and runs sample-level Sourmash containment screening for each sample. Every candidate reference identified by Sourmash for a sample enters shared alignment without artificial candidate truncation. Sourmash screening and shared alignment each traverse the paired-end FASTQ inputs in a single sequential pass, keeping FASTQ parsing independent of the number of candidate references.
 
-Output equivalence against native TRACS v1.1.4 has been verified on controlled inputs across per-reference BAM alignment records, decompressed pileup archives, raw allele-count matrices, posterior count CSVs, and consensus FASTA files. End-to-end offline installation, database indexing, automated screening, and batch execution have been validated. Fast gzip compression lowers CPU overhead during post-processing while keeping decompressed scientific contents unchanged. Actual wall-clock runtime and memory footprint depend on screened candidate counts, sequencing depth, alignment rates, and host concurrency. The commands below illustrate a 596-sample server batch.
+For the original 1.0.0 release, output equivalence against native TRACS v1.1.4 was verified on controlled inputs across per-reference BAM alignment records, decompressed pileup archives, raw allele-count matrices, posterior count CSVs, and consensus FASTA files. That validation also covered offline installation, database indexing, automated screening, and batch execution. The subsequent reliability fixes have separate offline regression checks below. Fast gzip compression lowers CPU overhead during post-processing while keeping decompressed scientific contents unchanged. Actual wall-clock runtime and memory footprint depend on screened candidate counts, sequencing depth, alignment rates, and host concurrency. The commands below illustrate a 596-sample server batch.
 
-Run the commands below on a Linux server after exporting absolute paths for `TRACS_PROJECT`, `GENOME_DIR`, `SAMPLE_METADATA`, and `READS_DIR` in the active shell with an existing `tracs` Conda environment. Required dependencies are Linux, Python 3.11+, NumPy, SciPy, Sourmash, TRACS v1.1.4, minimap2 (2.30 or 2.31), samtools, htsbox, gzip, a C compiler, and GNU Make. Bundled upstream source tarballs and licenses are provided under `vendor/` for offline compilation.
+Run the commands below on a Linux server after exporting absolute paths for `TRACS_PROJECT`, `GENOME_DIR`, `SAMPLE_METADATA`, and `READS_DIR` in the active shell with an existing `tracs` Conda environment. Required dependencies are Linux, Python 3.11+, NumPy, SciPy, Sourmash, TRACS v1.1.4, minimap2 (exact build 2.30-r1287 or 2.31-r1302), samtools, htsbox, gzip, a C compiler, and GNU Make. Bundled upstream source tarballs and licenses are provided under `vendor/` for offline compilation.
 
 ## 1. Extract the software package
 
@@ -61,7 +61,9 @@ The file `inputs/genomes_377.txt` lists exact reference genome IDs. The helper m
 
 ```bash
 cd "$TRACS_PROJECT" &&
-conda activate tracs && {
+conda activate tracs &&
+test ! -e reference_377 && test ! -L reference_377 &&
+mkdir reference_377.run && {
     nohup bash -c '
         python software/tracs-shared-reads/prepare_references.py \
             --genome-list software/tracs-shared-reads/inputs/genomes_377.txt \
@@ -69,24 +71,30 @@ conda activate tracs && {
             --output "$TRACS_PROJECT"/reference_377 \
             --threads 8
         result=$?
-        printf "%s\n" "$result" > reference_377.exit.code
+        printf "%s\n" "$result" > reference_377.run/exit.code.tmp &&
+        mv reference_377.run/exit.code.tmp reference_377.run/exit.code
         exit "$result"
-    ' > reference_377.launch.log 2>&1 < /dev/null &
-    printf '%s\n' "$!" > reference_377.pid
+    ' > reference_377.run/launch.log 2>&1 < /dev/null &
+    printf '%s\n' "$!" > reference_377.run/pid
 }
 ```
 
 ## 4. Check database build status
 
-The outer wrapper writes `reference_377.launch.log` while native database indexing logs to `reference_377/build-db.log`. Upon completion, `reference_377.exit.code` equals `0` and the verified archive is written to `reference_377/species_377.zip`.
+The preparation receipt records the stage, progress and last verified entry. Only a completed receipt and a zero exit code indicate success. A running receipt without a live process may indicate an interrupted attempt. Retain failed directories for diagnosis and use a fresh output path for a retry.
+
+An exclusive .run directory keeps the PID, log and exit status together. A second launch using the same paths stops before redirecting any files. Preserve both the work directory and its matching .run directory when retrying with new paths.
+
+The outer wrapper writes `reference_377.run/launch.log` while native database indexing logs to `reference_377/build-db.log`. Upon completion, `reference_377.run/exit.code` equals `0` and the verified archive is written to `reference_377/species_377.zip`.
 
 ```bash
 cd "$TRACS_PROJECT"
-cat reference_377.pid
-tail -n 20 reference_377.launch.log
+cat reference_377.run/pid
+cat reference_377/prepare-status.json
+tail -n 20 reference_377.run/launch.log
 tail -n 20 reference_377/build-db.log
-if [ -f reference_377.exit.code ]; then
-    cat reference_377.exit.code
+if [ -f reference_377.run/exit.code ]; then
+    cat reference_377.run/exit.code
     ls -lh reference_377/species_377.zip
 fi
 ```
@@ -134,12 +142,16 @@ PY
 
 ## 6. Run batch alignment and post-processing
 
-Launch batch processing after confirming `reference_377.exit.code` equals `0`. The output path `shared_reads` must be a new directory. This configuration runs 5 concurrent samples with 32 threads and 4 parallel reference post-processing workers per sample. Concurrent sample workers hold their own candidate reference indices in memory, so size `--jobs` according to total system RAM. Each sample performs fresh Sourmash screening followed by shared alignment, structured `memfd` allele counting, fast gzip compression, and `--keep-all` retention.
+Launch batch processing after confirming `reference_377.run/exit.code` equals `0`. The output path `shared_reads` must be a new directory. This configuration runs 5 concurrent samples with 32 threads and 4 parallel reference post-processing workers per sample. Concurrent sample workers hold their own candidate reference indices in memory, so size `--jobs` according to total system RAM. Each sample performs fresh Sourmash screening followed by shared alignment, structured `memfd` allele counting, fast gzip compression, and `--keep-all` retention.
 
 ```bash
 cd "$TRACS_PROJECT" &&
 conda activate tracs &&
-test "$(cat reference_377.exit.code)" = 0 && {
+test "$(cat reference_377.run/exit.code)" = 0 &&
+python -c 'import json, sys; sys.exit(json.load(open("reference_377/prepare-status.json"))["state"] != "complete")' &&
+test -f reference_377/species_377.zip &&
+test ! -e shared_reads && test ! -L shared_reads &&
+mkdir shared_reads.run && {
     nohup bash -c '
         python software/tracs-shared-reads/run_samples.py \
             --samples "$TRACS_PROJECT"/software/tracs-shared-reads/inputs/samples.tsv \
@@ -149,10 +161,11 @@ test "$(cat reference_377.exit.code)" = 0 && {
             --threads 32 \
             --reference-jobs 4
         result=$?
-        printf "%s\n" "$result" > shared_reads.exit.code
+        printf "%s\n" "$result" > shared_reads.run/exit.code.tmp &&
+        mv shared_reads.run/exit.code.tmp shared_reads.run/exit.code
         exit "$result"
-    ' > shared_reads.launch.log 2>&1 < /dev/null &
-    printf '%s\n' "$!" > shared_reads.pid
+    ' > shared_reads.run/launch.log 2>&1 < /dev/null &
+    printf '%s\n' "$!" > shared_reads.run/pid
 }
 ```
 
@@ -160,8 +173,8 @@ test "$(cat reference_377.exit.code)" = 0 && {
 
 ```bash
 cd "$TRACS_PROJECT"
-cat shared_reads.pid
-tail -n 20 shared_reads.launch.log
+cat shared_reads.run/pid
+tail -n 20 shared_reads.run/launch.log
 python - <<'PY'
 from collections import Counter
 import csv
@@ -174,16 +187,26 @@ for state, count in sorted(states.items()):
     print(f"{state}\t{count}")
 print("Batch state:", json.loads(Path("shared_reads/run_identity.json").read_text())["state"])
 PY
-if [ -f shared_reads.exit.code ]; then
-    cat shared_reads.exit.code
+if [ -f shared_reads.run/exit.code ]; then
+    cat shared_reads.run/exit.code
 fi
 ```
 
-When the batch finishes cleanly, `run_identity.json` reports `complete`, all samples in `shared_reads/status.tsv` show `complete`, and `shared_reads.exit.code` contains `0`. Per-sample wrapper logs are stored at `shared_reads/logs/<sample>.log`, while detailed mapper and per-reference timing profiles reside under `logs/` inside each sample's work directory. Both `run.pid` and `run_identity.json` persist after completion for provenance auditing.
+When the batch finishes cleanly, `run_identity.json` reports `complete`, all samples in `shared_reads/status.tsv` show `complete`, and `shared_reads.run/exit.code` contains `0`. Per-sample wrapper logs are stored at `shared_reads/logs/<sample>.log`, while detailed mapper and per-reference timing profiles reside under `logs/` inside each sample's work directory. Both `run.pid` and `run_identity.json` persist after completion for provenance auditing.
 
-Concrete sample outputs live under `shared_reads/align_work/<sample>/`, and `shared_reads/align_out/<sample>/` is created as a directory symlink once `align.complete` is atomically committed (keep `align_work` intact to resolve `align_out` targets). Failed attempts record diagnostics in `failure.txt` while preserving working state. Intermediate per-reference BAM shards and temporary reference FASTA copies are cleaned up after each reference succeeds, retaining compressed pileups, posterior count CSVs, consensus FASTA files, Sourmash hit tables, and provenance manifests.
+The sample directory under `shared_reads/align_work/<sample>/` holds the results. The runner writes `align.computed`, creates and verifies the `align_out/<sample>` link, then publishes `align.complete`. The batch checks both records, the link destination, and output names and sizes. Keep the work directory in place. This requires a filesystem supporting symbolic and hard links. Size checks cannot detect a same-size content change.
+
+Batch locks live in `align_locks/`, and per-reference worker logs are in `logs/workers/` within each sample directory. The terminal state and `exit_code` in `run_identity.json` share one decision. A launch error identifies the affected sample in `launch_failed_sample`.
+
+Computation errors leave `failure.txt`. If computation succeeded but publication failed, check `progress.log`. The `recover-link` command accepts `--sample`, `--work-dir` and `--output` for the original paths. It checks the new computation record and files before restoring the link or completion marker. It does not rerun computation, replace an unrelated link, rewrite an old batch status, or accept older records missing the publication details.
+
+Intermediate per-reference BAM shards and temporary reference FASTA copies are cleaned up after each reference succeeds, retaining compressed pileups, posterior count CSVs, consensus FASTA files, Sourmash hit tables, and provenance manifests.
 
 Output filenames match native TRACS conventions (`*_pileup.txt.gz`, `*_posterior_counts_ref_*.csv.gz`, `*_posterior_counts_ref_*.fasta`, and `*_sourmash_hits.csv`). Low-coverage references may omit posterior counts or FASTA outputs under native TRACS thresholds. Pass the `align_out/<sample>/` directories to downstream `tracs combine` and `tracs distance`.
+
+## Offline regression checks
+
+Run `python -B -m unittest discover -s tests` from the repository root on Linux with Python 3.11.4 or newer, NumPy, a C compiler, GNU-compatible linker, pthreads and zlib headers and library. Set `CC` if your compiler has a different name. The preparation and runner checks use temporary files and simulated child processes. Native tests cover exact index reads, paired boundaries, worker startup failures, input errors and file finalization in both bundled versions where applicable. No project reads are required. These checks do not establish end-to-end numerical equivalence.
 
 ## License
 

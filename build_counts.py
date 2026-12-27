@@ -10,6 +10,49 @@ import subprocess
 import tarfile
 
 
+def patch_pileup(text):
+    # bam_mplp_auto folds callback errors into EOF. Keep the terminal status
+    # on the input itself, including when the iterator drains buffered records.
+    replacements = {
+        "} aux_t;": "\tint read_status;\n} aux_t;",
+        "\tif (ret < 0) return ret;": (
+            "\tif (ret >= 0 && b->core.tid >= aux->h->n_targets) ret = -5;\n"
+            "\tif (ret < 0 && aux->read_status >= -1) aux->read_status = ret;\n"
+            "\tif (ret < 0) return ret;"),
+        "int main_pileup(int argc, char *argv[])": '#include "counts_sink.h"\n\nint main_pileup(int argc, char *argv[])',
+        "\tvoid *bed = 0;": "\tvoid *bed = 0;\n\tcounts_sink_t counts_sink;\n\tint failed = 0;",
+        "\t\thtmp = bam_hdr_read(data[i]->fp);": (
+            "\t\thtmp = data[i]->fp ? bam_hdr_read(data[i]->fp) : NULL;\n"
+            '\t\tif (!htmp) { fprintf(stderr, "Cannot read BAM header: %s\\n", argv[optind+i]); return 2; }'),
+        "\t// the core multi-pileup loop": (
+            "\tcounts_sink = counts_open(fai, h, n == 1 && !reg && !bed && !is_vcf && !is_fa && !var_only && show_2strand && !qual_as_depth);\n"
+            "\t// the core multi-pileup loop"),
+        "\t\tif (pos < beg || pos >= end) continue;": (
+            "\t\tif (counts_sink.values && (tid < 0 || tid >= h->n_targets || pos < 0 || (uint32_t)pos >= h->target_len[tid])) {\n"
+            '\t\t\tfprintf(stderr, "Position outside structured counts reference\\n"); failed = 1; break;\n'
+            "\t\t}\n\t\tif (pos < beg || pos >= end) continue;"),
+        "\t\t\t\tref = fai_fetch(fai, h->target_name[tid], &l_ref);": (
+            "\t\t\t\tref = fai_fetch(fai, h->target_name[tid], &l_ref);\n"
+            "\t\t\t\tif (counts_sink.values && !counts_reference_ok(ref, l_ref, h->target_len[tid])) { failed = 1; break; }"),
+        "\t\t\t} else { // print VCF or allele summary": (
+            "\t\t\t} else { // print VCF or allele summary\n"
+            "\t\t\t\tif (counts_sink.values) counts_put(&counts_sink, &aux, tid, pos, ref[pos]);"),
+        "\t\tbgzf_close(data[i]->fp);": (
+            "\t\tif (data[i]->read_status != -1 && !failed) {\n"
+            '\t\t\tfprintf(stderr, "BAM read failed: %s (status %d)\\n", argv[optind+i], data[i]->read_status);\n'
+            "\t\t\tfailed = 1;\n\t\t}\n"
+            '\t\tif (bgzf_close(data[i]->fp)) { fprintf(stderr, "Cannot close BAM: %s\\n", argv[optind+i]); failed = 1; }'),
+        "\treturn 0;\n}": (
+            "\tif (fflush(stdout) || ferror(stdout)) failed = 1;\n"
+            "\tcounts_close(&counts_sink, !failed);\n\treturn failed ? 2 : 0;\n}"),
+    }
+    for old, new in replacements.items():
+        if text.count(old) != 1:
+            raise RuntimeError(f"Unexpected htsbox source block: {old}")
+        text = text.replace(old, new)
+    return text
+
+
 def build_counts(output, threads=4):
     output = Path(output).absolute()
     here = Path(__file__).resolve().parent
@@ -46,20 +89,7 @@ def build_counts(output, threads=4):
     subprocess.run(["make", "-j", str(threads), "libz.a"], cwd=zlib_source, check=True)
     shutil.copyfile(here / "counts_sink.h", source / "counts_sink.h")
     path = source / "pileup.c"
-    text = path.read_text()
-    replacements = {
-        "int main_pileup(int argc, char *argv[])": '#include "counts_sink.h"\n\nint main_pileup(int argc, char *argv[])',
-        "\tvoid *bed = 0;": "\tvoid *bed = 0;\n\tcounts_sink_t counts_sink;",
-        "\t// the core multi-pileup loop": "\tcounts_sink = counts_open(fai, h, n == 1 && !reg && !bed && !is_vcf && !is_fa && !var_only && show_2strand && !qual_as_depth);\n\t// the core multi-pileup loop",
-        "\t\t\t} else { // print VCF or allele summary": "\t\t\t} else { // print VCF or allele summary\n\t\t\t\tcounts_put(&counts_sink, &aux, tid, pos, ref && pos < l_ref ? ref[pos] : 'N');",
-        "\tbam_hdr_destroy(h);": "\tcounts_close(&counts_sink);\n\tbam_hdr_destroy(h);",
-        "\treturn 0;\n}": "\treturn fflush(stdout) || ferror(stdout) ? 2 : 0;\n}",
-    }
-    for old, new in replacements.items():
-        if text.count(old) != 1:
-            raise RuntimeError(f"Unexpected htsbox source block: {old}")
-        text = text.replace(old, new)
-    path.write_text(text)
+    path.write_text(patch_pileup(path.read_text()))
     makefile = source / "Makefile"
     text = makefile.read_text()
     if text.count("-lpthread -lz -lm") != 1:
